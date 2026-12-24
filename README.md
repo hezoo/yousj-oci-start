@@ -52,3 +52,7 @@ python3 yousj_oci_start.py --job job.json
 `python3 test_mock.py` — 模拟 API 的无容量重试、配额停机与错误分类，不连真实账号。
 
 > 真机联调需要一个可用的甲骨文账号（API 凭据）；账号到位后先 `--dry-run` 再正式跑。
+
+## License
+
+MIT + NO CLAUDE License (MITNC-1.0) — see [LICENSE](LICENSE). No Claude / Anthropic use permitted.
