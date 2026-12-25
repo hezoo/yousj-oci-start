@@ -229,11 +229,13 @@ class App:
         real_sleep = core.time.sleep
 
         def guarded_sleep(sec):
-            if self.stop_flag.is_set():
-                raise StopFlag()
-            real_sleep(min(sec, 2))
-            if self.stop_flag.is_set():
-                raise StopFlag()
+            remaining = sec
+            while remaining > 0:
+                if self.stop_flag.is_set():
+                    raise StopFlag()
+                chunk = min(remaining, 1)
+                real_sleep(chunk)
+                remaining -= chunk
 
         core.time.sleep = guarded_sleep
         try:
