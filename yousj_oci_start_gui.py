@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 """
 Yousj OCI Start 图形版 — 打开窗口，粘贴 API 信息，点「开始抢机」就行。
-
-API 信息从哪来：甲骨文控制台右上角头像 → 我的概要信息 → API 密钥 →
-添加 API 密钥 → 生成后页面会显示四项（用户 OCID、指纹、租户 OCID、区域）
-和一段私钥，全部复制到本窗口对应位置即可。
-私钥只保存在本机 ~/.oci/ 目录，不上传任何地方。
 """
 
 import json
@@ -96,7 +91,7 @@ class App:
         self.stop_flag = threading.Event()
         self.worker = None
         root.title("Yousj OCI Start — 甲骨文抢机")
-        root.geometry("640x720")
+        root.geometry("640x750")
 
         frm = ttk.Frame(root, padding=10)
         frm.pack(fill="both", expand=True)
@@ -121,8 +116,18 @@ class App:
         self.interval.insert(0, "60")
         self.interval.grid(row=6, column=1, sticky="w", pady=3)
 
+        # --- NEW: Priority Switch ---
+        ttk.Label(frm, text="抢机顺序").grid(row=7, column=0, sticky="e", pady=3)
+        self.priority = tk.StringVar(value="arm_first")
+        prio_frm = ttk.Frame(frm)
+        prio_frm.grid(row=7, column=1, sticky="w", pady=3)
+        ttk.Radiobutton(prio_frm, text="ARM 优先 (ARM → AMD×2)",
+                        variable=self.priority, value="arm_first").pack(side="left", padx=(0, 12))
+        ttk.Radiobutton(prio_frm, text="AMD 优先 (AMD×2 → ARM)",
+                        variable=self.priority, value="amd_first").pack(side="left")
+
         btns = ttk.Frame(frm)
-        btns.grid(row=7, column=0, columnspan=2, pady=8)
+        btns.grid(row=8, column=0, columnspan=2, pady=8)
         self.start_btn = ttk.Button(btns, text="开始抢机", command=self.start)
         self.start_btn.pack(side="left", padx=5)
         self.stop_btn = ttk.Button(btns, text="停止", command=self.stop, state="disabled")
@@ -131,10 +136,10 @@ class App:
 
         ttk.Label(frm, text="目标：ARM 2核12G ×1 + AMD 小鸡 ×2（免费额度内），"
                             "SSH 密钥自动生成在本机 ~/.oci/").grid(
-            row=8, column=0, columnspan=2, sticky="w", pady=2)
+            row=9, column=0, columnspan=2, sticky="w", pady=2)
 
         self.log_box = tk.Text(frm, height=16, width=76, state="disabled")
-        self.log_box.grid(row=9, column=0, columnspan=2, pady=5)
+        self.log_box.grid(row=10, column=0, columnspan=2, pady=5)
 
         self._load()
         self.root.after(150, self._drain_log)
@@ -159,6 +164,7 @@ class App:
             "user": self.user.get(),
             "fingerprint": self.fingerprint.get(),
             "interval": self.interval.get(),
+            "priority": self.priority.get(),
         }
 
     def save(self):
@@ -185,6 +191,7 @@ class App:
                 self.fingerprint.insert(0, s.get("fingerprint", ""))
                 self.interval.delete(0, "end")
                 self.interval.insert(0, s.get("interval", "60"))
+                self.priority.set(s.get("priority", "arm_first"))
             except Exception:
                 pass
         if os.path.exists(API_KEY_PATH):
@@ -213,18 +220,19 @@ class App:
         except Exception as e:
             messagebox.showerror("配置有问题", str(e))
             return
+        priority = self.priority.get()
         self.save()
         self.stop_flag.clear()
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
-        self.worker = threading.Thread(target=self._run, args=(cfg, interval), daemon=True)
+        self.worker = threading.Thread(target=self._run, args=(cfg, interval, priority), daemon=True)
         self.worker.start()
 
     def stop(self):
         self.stop_flag.set()
         self._log("正在停止…（当前这次尝试结束后停下）")
 
-    def _run(self, cfg, interval):
+    def _run(self, cfg, interval, priority):
         core.log = lambda m: self._log(m)  # 核心模块的日志转到窗口
         real_sleep = core.time.sleep
 
@@ -249,18 +257,47 @@ class App:
             self._log(f"SSH 公钥就绪（私钥在 {SSH_PRIV_PATH}，登录机器时用它）")
             job = {"_compartment_id": tenancy, "display_name_prefix": "yousj"}
             subnet_id = core.pick_subnet(vcn, tenancy).id
-            targets = [
-                {"shape": "VM.Standard.A1.Flex", "ocpus": 2, "memory_gbs": 12,
-                 "boot_volume_gbs": 100, "count": 1},
-                {"shape": "VM.Standard.E2.1.Micro", "boot_volume_gbs": 50, "count": 2},
-            ]
+
+            arm_target = {"shape": "VM.Standard.A1.Flex", "ocpus": 2, "memory_gbs": 12,
+                          "boot_volume_gbs": 100, "count": 1}
+            amd_target = {"shape": "VM.Standard.E2.1.Micro", "boot_volume_gbs": 50, "count": 2}
+
+            if priority == "amd_first":
+                targets = [amd_target, arm_target]
+                self._log("当前顺序：AMD 优先（AMD×2 → ARM）")
+            else:
+                targets = [arm_target, amd_target]
+                self._log("当前顺序：ARM 优先（ARM → AMD×2）")
+
             made = 0
             for t in targets:
                 image_id = core.pick_image(compute, tenancy, t["shape"]).id
                 for _ in range(t["count"]):
                     made += 1
-                    core.snipe_one(compute, job, t, ads, image_id, subnet_id,
-                                   ssh_pub, made, interval, 0)
+                    while True:
+                        try:
+                            core.snipe_one(compute, job, t, ads, image_id, subnet_id,
+                                           ssh_pub, made, interval, 0)
+                            break
+                        except StopFlag:
+                            raise
+                        except Exception as e:
+                            msg = str(e)
+                            retry_keywords = (
+                                "timed out",
+                                "ConnectTimeoutError",
+                                "ConnectionError",
+                                "Max retries exceeded",
+                                "Temporary failure",
+                                "Name or service not known",
+                                "SSLError",
+                                "RemoteDisconnected",
+                            )
+                            if any(k.lower() in msg.lower() for k in retry_keywords):
+                                self._log(f"⚠️ 网络连接超时/波动，{interval} 秒后自动重试：{msg[:80]}")
+                                guarded_sleep(interval)
+                            else:
+                                raise
             self._log("✅ 全部抢完！窗口可以关了")
             core.notify_tg("✅ Yousj OCI Start（图形版）抢机完成")
         except StopFlag:
